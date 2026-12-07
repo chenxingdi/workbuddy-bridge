@@ -30,7 +30,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -49,6 +49,15 @@ const CN_EXE_NAMES = ['workbuddy.exe'];
 
 /** A build that ships the product name verbatim, e.g. "WorkBuddy AI.exe". */
 const VERBATIM_AI_EXE = /^workbuddy[\s_.-]*ai\.exe$/iu;
+
+/**
+ * Newer installs ship a small launcher at the advertised path and keep the
+ * actual Electron binary under `versions\<version>\`. The launcher cannot run
+ * `-e` scripts: with ELECTRON_RUN_AS_NODE=1 it only emits activation logs,
+ * which makes credential decryption fail with "malformed JSON". Prefer the
+ * real app binary whenever this versioned layout is present.
+ */
+const VERSIONED_APP_NAMES = { ai: ['WorkBuddyAI-app.exe'], cn: ['WorkBuddy-app.exe'] };
 
 /** Where each edition installs, relative to a root directory. */
 const INSTALL_SUBPATHS = {
@@ -81,8 +90,42 @@ export function classifyBinary(path) {
   const name = basename(path).trim().toLowerCase();
   if (CN_EXE_NAMES.includes(name)) return 'cn';
   if (AI_EXE_NAMES.includes(name)) return 'ai';
+  if (VERSIONED_APP_NAMES.ai.some((n) => n.toLowerCase() === name)) return 'ai';
+  if (VERSIONED_APP_NAMES.cn.some((n) => n.toLowerCase() === name)) return 'cn';
   if (VERBATIM_AI_EXE.test(name)) return 'ai';
   return 'unknown';
+}
+
+/**
+ * Resolve a versioned-layout launcher to its real Electron binary.
+ * Returns the input unchanged when there is no such layout, so older
+ * installs — where the advertised path IS the Electron binary — keep working.
+ */
+function resolveVersionedApp(path) {
+  const kind = classifyBinary(path);
+  if (kind !== 'ai' && kind !== 'cn') return path;
+  const versionsDir = join(dirname(path), 'versions');
+  let entries;
+  try {
+    if (!statSync(versionsDir).isDirectory()) return path;
+    entries = readdirSync(versionsDir, { withFileTypes: true });
+  } catch {
+    return path;
+  }
+  const dirs = entries
+    .filter((e) => e.isDirectory() && /^\d[\w.-]*$/u.test(e.name))
+    .sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
+  for (const dir of dirs) {
+    for (const name of VERSIONED_APP_NAMES[kind]) {
+      const candidate = join(versionsDir, dir.name, name);
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        // Keep looking; an incomplete version directory is not an error.
+      }
+    }
+  }
+  return path;
 }
 
 /**
@@ -110,7 +153,7 @@ export function validateCandidate(path, edition) {
   }
 
   // Command-line switches or icon indices must not survive into a spawn.
-  return trimmed.replace(/,\d+$/u, '');
+  return resolveVersionedApp(trimmed.replace(/,\d+$/u, ''));
 }
 
 /** Interpret the layout beside an exe as supporting evidence. */
